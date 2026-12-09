@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -631,6 +632,22 @@ class WelcomeCog(commands.Cog):
         embed.set_image(url=f"attachment://{fname}")
         await channel.send(content=mention_content, embed=embed, file=discord.File(io.BytesIO(png), filename=fname))
 
+    async def _send_card_with_retry(
+        self, member: discord.Member, channel: discord.TextChannel, gcfg: GuildWelcomeConfig, *, kind: str
+    ) -> None:
+        delays = (8, 25)
+        for attempt in range(len(delays) + 1):
+            try:
+                await self._send_card(member, channel, gcfg, kind=kind)
+                return
+            except discord.HTTPException as exc:
+                if exc.status == 429 and attempt < len(delays):
+                    wait_s = delays[attempt]
+                    logger.warning("%s hit 429 on send; retrying in %ds...", kind.capitalize(), wait_s)
+                    await asyncio.sleep(wait_s)
+                    continue
+                raise
+
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         await self._restore_from_owner_dm()
@@ -648,7 +665,7 @@ class WelcomeCog(commands.Cog):
         ch = self._find_welcome_ch(member.guild, gcfg)
         if ch:
             try:
-                await self._send_card(member, ch, gcfg, kind="welcome")
+                await self._send_card_with_retry(member, ch, gcfg, kind="welcome")
             except Exception as exc:
                 logger.exception("Welcome send failed: %s", exc)
 
@@ -660,7 +677,7 @@ class WelcomeCog(commands.Cog):
         ch = self._find_goodbye_ch(member.guild, gcfg)
         if ch:
             try:
-                await self._send_card(member, ch, gcfg, kind="goodbye")
+                await self._send_card_with_retry(member, ch, gcfg, kind="goodbye")
             except Exception as exc:
                 logger.exception("Goodbye send failed: %s", exc)
 
@@ -943,11 +960,14 @@ class WelcomeBot(commands.Bot):
         intents = discord.Intents.default()
         intents.members = True
         intents.message_content = True
+        proxy_url = os.getenv("DISCORD_PROXY", "").strip() or None
         super().__init__(
             command_prefix=commands.when_mentioned_or(command_prefix),
             intents=intents,
             help_command=None,
             max_messages=100,
+            max_ratelimit_timeout=60.0,
+            proxy=proxy_url,
         )
         self.bot_name = bot_name
         self.embed_color = embed_color
@@ -976,10 +996,16 @@ class WelcomeBot(commands.Bot):
         if isinstance(error, commands.CommandNotFound):
             return
         if isinstance(error, commands.MissingPermissions):
-            await ctx.send("Ye command sirf Server Admin / Manage Server wale chala sakte hain.")
+            try:
+                await ctx.send("Ye command sirf Server Admin / Manage Server wale chala sakte hain.")
+            except discord.HTTPException:
+                pass
             return
         if isinstance(error, commands.BadArgument):
-            await ctx.send(f"Galat input: `{error}`")
+            try:
+                await ctx.send(f"Galat input: `{error}`")
+            except discord.HTTPException:
+                pass
             return
         logger.exception("[%s] Unhandled command error: %s", self.bot_name, error)
 
