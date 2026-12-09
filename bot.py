@@ -29,11 +29,14 @@ class MusicBot(commands.Bot):
         intents.message_content = True
         intents.voice_states = True
 
+        proxy_url = os.getenv("DISCORD_PROXY", "").strip() or None
         super().__init__(
             command_prefix=commands.when_mentioned_or(config.command_prefix),
             intents=intents,
             help_command=None,
             max_messages=100,
+            max_ratelimit_timeout=60.0,
+            proxy=proxy_url,
         )
         self.config = config
         self._profile_synced = False
@@ -150,19 +153,29 @@ class MusicBot(commands.Bot):
         if isinstance(error, commands.CommandNotFound):
             return
         if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(
-                f"Argument missing hai. Example: `{self.config.command_prefix}play Kesariya` ya `/play`"
-            )
+            try:
+                await ctx.send(
+                    f"Argument missing hai. Example: `{self.config.command_prefix}play Kesariya` ya `/play`"
+                )
+            except discord.HTTPException:
+                pass
             return
         if isinstance(error, commands.BadArgument):
-            await ctx.send(f"Galat input: `{error}`")
+            try:
+                await ctx.send(f"Galat input: `{error}`")
+            except discord.HTTPException:
+                pass
             return
         logger.exception("Unhandled command error: %s", error)
-        await ctx.send("Command chalate waqt kuch error aa gaya. Console logs check karo.")
+        try:
+            await ctx.send("Command chalate waqt kuch error aa gaya. Console logs check karo.")
+        except discord.HTTPException as http_exc:
+            logger.warning("Failed sending error reply (HTTP %s): %s", http_exc.status, http_exc.text)
 
 
 async def _run_bot_supervised(name: str, coro_factory) -> None:
     """Run a Discord bot task so an error in one bot never crashes the sibling bot."""
+    backoff = 10
     while True:
         try:
             await coro_factory()
@@ -175,9 +188,20 @@ async def _run_bot_supervised(name: str, coro_factory) -> None:
         except discord.PrivilegedIntentsRequired:
             logger.error("[%s] Required Privileged Intents are not enabled in Discord Portal!", name)
             break
+        except discord.HTTPException as exc:
+            delay = 60 if exc.status == 429 else backoff
+            logger.exception("[%s] Discord HTTP %s; restarting in %ds...", name, exc.status, delay)
+            await asyncio.sleep(delay)
+            backoff = min(backoff * 2, 120)
         except Exception as exc:
-            logger.exception("[%s] Unexpected crash (%s); restarting in 10s...", name, exc)
-            await asyncio.sleep(10)
+            logger.exception("[%s] Unexpected crash (%s); restarting in %ds...", name, exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+
+
+async def _run_music_bot(config: BotConfig) -> None:
+    async with MusicBot(config) as bot:
+        await bot.start(config.token)
 
 
 async def _run_all(config: BotConfig, welcome_token: str) -> None:
@@ -187,7 +211,7 @@ async def _run_all(config: BotConfig, welcome_token: str) -> None:
     welcome_prefix = os.getenv("WELCOME_COMMAND_PREFIX", "!").strip() or "!"
     tasks = [
         asyncio.create_task(
-            _run_bot_supervised(config.bot_name, lambda: MusicBot(config).start(config.token))
+            _run_bot_supervised(config.bot_name, lambda: _run_music_bot(config))
         ),
         asyncio.create_task(
             _run_bot_supervised(
