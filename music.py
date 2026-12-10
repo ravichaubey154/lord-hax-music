@@ -205,9 +205,16 @@ class YTDLPExtractor:
         """Clean a YouTube video title while preserving artist names for exact matching."""
         s = html.unescape(title)
         s = re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", s)
-        s = re.sub(r"[|•·/\\]+", " ", s)
+        s = re.sub(r"#\w+", " ", s)
         s = re.sub(
-            r"\b(official|music|video|audio|lyric|lyrics|lyrical|4k|hd|uhd|full\s*song|full\s*video|new\s*song|latest\s*song|song|ft\.?|feat\.?|prod\.?|records?|record|music\s*label|t-series|zeemusic|sony\s*music|kripa)\b",
+            r"\b(?:prod\.?|produced|dir\.?|directed|mixed|mastered)\s+by\b.*$",
+            " ",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"[|•·/\\\-–—.,!?]+", " ", s)
+        s = re.sub(
+            r"\b(official|music|video|audio|lyric|lyrics|lyrical|4k|hd|uhd|full\s*song|full\s*video|new\s*song|latest\s*song|song|ft\.?|feat\.?|prod\.?|records?|record|music\s*label|t-series|zeemusic|sony\s*music|kripa|special\s*version)\b",
             " ",
             s,
             flags=re.IGNORECASE,
@@ -435,10 +442,31 @@ class YTDLPExtractor:
         search_query: str,
         requester_id: int,
         requester_name: str,
+        *,
+        strict_match: bool = False,
+        author_hint: Optional[str] = None,
     ) -> list[Track]:
         """Fallback to SoundCloud, preferring full-length non-preview tracks (>45s)."""
         cleaned = cls._clean_search_title(search_query)
-        logger.info("Falling back to SoundCloud search for: '%s'", cleaned)
+        q_tokens = cls._tokenize(cleaned)
+        candidates: list[str] = [cleaned]
+        words = cleaned.split()
+        if len(words) > 4:
+            candidates.append(" ".join(words[:4]))
+        if author_hint:
+            clean_author = cls._clean_search_title(author_hint)
+            author_tokens = cls._tokenize(clean_author)
+            if clean_author and author_tokens and not author_tokens.issubset(q_tokens):
+                candidates.append(f"{clean_author} {cleaned}")
+
+        seen: set[str] = set()
+        search_queries: list[str] = []
+        for q in candidates:
+            q_norm = q.strip()
+            if q_norm and q_norm.lower() not in seen:
+                seen.add(q_norm.lower())
+                search_queries.append(q_norm)
+
         opts = {
             "format": "bestaudio/best",
             "noplaylist": True,
@@ -448,10 +476,16 @@ class YTDLPExtractor:
             "geo_bypass": True,
             "socket_timeout": 10,
         }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"scsearch5:{cleaned}", download=False)
 
-        entries = [e for e in (info.get("entries") or []) if e] if info else []
+        entries: list[dict] = []
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            for sc_query in search_queries:
+                logger.info("Falling back to SoundCloud search for: '%s'", sc_query)
+                info = ydl.extract_info(f"scsearch5:{sc_query}", download=False)
+                entries = [e for e in (info.get("entries") or []) if e] if info else []
+                if entries:
+                    break
+
         if not entries:
             return []
 
@@ -461,7 +495,21 @@ class YTDLPExtractor:
             for e in entries
             if (e.get("duration") or 0) > 45 and "preview" not in (e.get("url") or "").lower()
         ]
-        chosen = full_entries[0] if full_entries else entries[0]
+        pool = full_entries if full_entries else entries
+
+        def _score(entry: dict) -> float:
+            cand_tokens = cls._tokenize(
+                f"{entry.get('title') or ''} {entry.get('uploader') or entry.get('channel') or ''}"
+            )
+            return len(q_tokens & cand_tokens) / max(len(q_tokens), 1)
+
+        chosen = max(pool, key=_score)
+        best_score = _score(chosen)
+        if strict_match and best_score < 0.35:
+            logger.info("SoundCloud best score %.2f too low for '%s'; skipping.", best_score, cleaned)
+            return []
+
+        logger.info("Resolved via SoundCloud (score=%.2f): %s", best_score, chosen.get("title"))
         return cls._info_to_tracks(
             chosen,
             is_url=False,
@@ -482,6 +530,7 @@ class YTDLPExtractor:
         """Fast <1s resolution via JioSaavn (320kbps full tracks) with SoundCloud non-preview fallback."""
         lookup_query = query
         override_url: Optional[str] = None
+        author_hint: Optional[str] = None
         is_yt_url = is_url and any(h in search_target.lower() for h in ("youtube.com", "youtu.be"))
 
         if is_yt_url:
@@ -489,6 +538,7 @@ class YTDLPExtractor:
             if not oembed or not oembed.get("title"):
                 return []
             lookup_query = oembed["title"]
+            author_hint = oembed.get("author_name")
             override_url = search_target
 
         # 1. Try JioSaavn first (~0.2s, full 320kbps studio audio)
@@ -519,7 +569,13 @@ class YTDLPExtractor:
 
         # 2. Fallback to SoundCloud full-length non-preview track
         try:
-            sc_tracks = cls._soundcloud_fallback(lookup_query, requester_id, requester_name)
+            sc_tracks = cls._soundcloud_fallback(
+                lookup_query,
+                requester_id,
+                requester_name,
+                strict_match=is_yt_url,
+                author_hint=author_hint,
+            )
             if sc_tracks:
                 return sc_tracks
         except Exception as sc_exc:
