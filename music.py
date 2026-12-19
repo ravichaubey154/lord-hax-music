@@ -76,6 +76,15 @@ GENERIC_AUTHOR_MARKERS: tuple[str, ...] = (
     "beats", "official", "entertainment", "topic", "lyrics", "lofi", "mix",
 )
 
+DERIVATIVE_STRONG_KEYWORDS: tuple[str, ...] = (
+    "cover", "karaoke", "instrumental", "tribute", "ringtone", "parody",
+    "reply version",
+)
+DERIVATIVE_LIGHT_KEYWORDS: tuple[str, ...] = (
+    "remix", "slowed", "reverb", "8d", "nightcore", "sped up", "lofi",
+    "lo-fi", "unplugged", "mashup", "acoustic",
+)
+
 
 def _build_ffmpeg_before_options(http_headers: Optional[dict[str, str]] = None) -> str:
     """Attach User-Agent and extra HTTP headers safely so proxied audio CDNs never 403."""
@@ -346,6 +355,7 @@ class YTDLPExtractor:
             s,
             flags=re.IGNORECASE,
         )
+        s = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]+", " ", s)
         s = re.sub(r"[|•·/\\\-–—.,!?&+]+", " ", s)
         s = re.sub(
             r"\b(official|music|video|audio|lyric|lyrics|lyrical|4k|hd|uhd|full\s*song|full\s*video|new\s*song|latest\s*song|song|ft\.?|feat\.?|prod\.?|records?|record|music\s*label|t-series|zeemusic|sony\s*music|kripa|visualiser|visualizer|whatsapp|status)\b",
@@ -445,8 +455,9 @@ class YTDLPExtractor:
         all_core_tokens: set[str],
         *,
         strict_match: bool,
+        requested_text: str = "",
     ) -> float:
-        """Score a candidate using core song/artist tokens; reject filler-only false matches."""
+        """Score a candidate using core song/artist tokens; reject filler-only and unrequested covers."""
         cand_tokens = cls._tokenize(candidate_text)
         if not all_core_tokens:
             return 0.0
@@ -458,7 +469,19 @@ class YTDLPExtractor:
                 return 0.0
             if len(all_core_tokens) >= 2 and len(matched) < 2:
                 return 0.0
-        return len(matched) / len(all_core_tokens)
+        score = len(matched) / len(all_core_tokens)
+
+        cand_low = html.unescape(candidate_text).lower()
+        req_low = html.unescape(requested_text).lower()
+        for kw in DERIVATIVE_STRONG_KEYWORDS:
+            if re.search(rf"\b{re.escape(kw)}\b", cand_low) and kw not in req_low:
+                score -= 0.50
+                break
+        for kw in DERIVATIVE_LIGHT_KEYWORDS:
+            if re.search(rf"\b{re.escape(kw)}\b", cand_low) and kw not in req_low:
+                score -= 0.25
+                break
+        return score
 
     @classmethod
     def _http_get_json(cls, url: str, timeout: int = 6) -> dict | list:
@@ -707,7 +730,7 @@ class YTDLPExtractor:
         return url.replace("_96.mp4", target)
 
     @classmethod
-    def _saavn_search(
+    def _saavn_search_scored(
         cls,
         query: str,
         requester_id: int,
@@ -716,8 +739,8 @@ class YTDLPExtractor:
         strict_match: bool = False,
         override_webpage_url: Optional[str] = None,
         author_hint: Optional[str] = None,
-    ) -> list[Track]:
-        """Search JioSaavn for full-length studio audio (320kbps/160kbps, ~0.2s)."""
+    ) -> tuple[list[Track], float]:
+        """Search JioSaavn for full-length studio audio (320kbps/160kbps) and return (tracks, best_score)."""
         search_queries, anchor_tokens, all_core_tokens = cls._build_search_candidates(
             query, author_hint=author_hint
         )
@@ -760,8 +783,11 @@ class YTDLPExtractor:
                     anchor_tokens,
                     all_core_tokens,
                     strict_match=strict_match,
+                    requested_text=query,
                 )
                 if strict_match and raw_score < 0.40:
+                    continue
+                if not strict_match and raw_score <= 0.0:
                     continue
                 # Slight preference for earlier JioSaavn relevance rank
                 score = raw_score - (idx * 0.02)
@@ -788,13 +814,36 @@ class YTDLPExtractor:
                         source="saavn",
                         stream_fetched_at=time.monotonic(),
                     )
-            if best_track is not None and best_score >= 0.70:
+            if best_track is not None and best_score >= 0.85:
                 break
 
         if best_track is None:
-            return []
-        logger.info("Resolved via JioSaavn (score=%.2f): %s (%ss)", best_score, best_track.title, best_track.duration)
-        return [best_track]
+            return [], -1.0
+        return [best_track], best_score
+
+    @classmethod
+    def _saavn_search(
+        cls,
+        query: str,
+        requester_id: int,
+        requester_name: str,
+        *,
+        strict_match: bool = False,
+        override_webpage_url: Optional[str] = None,
+        author_hint: Optional[str] = None,
+    ) -> list[Track]:
+        """Search JioSaavn for full-length studio audio (320kbps/160kbps, ~0.2s)."""
+        tracks, score = cls._saavn_search_scored(
+            query,
+            requester_id,
+            requester_name,
+            strict_match=strict_match,
+            override_webpage_url=override_webpage_url,
+            author_hint=author_hint,
+        )
+        if tracks:
+            logger.info("Resolved via JioSaavn (score=%.2f): %s (%ss)", score, tracks[0].title, tracks[0].duration)
+        return tracks
 
     @classmethod
     def _extract_youtube_once(
@@ -907,7 +956,7 @@ class YTDLPExtractor:
         return tracks
 
     @classmethod
-    def _soundcloud_fallback(
+    def _soundcloud_fallback_scored(
         cls,
         search_query: str,
         requester_id: int,
@@ -915,8 +964,8 @@ class YTDLPExtractor:
         *,
         strict_match: bool = False,
         author_hint: Optional[str] = None,
-    ) -> list[Track]:
-        """Fallback to SoundCloud across ranked candidates, filtering out 30s Go+ previews."""
+    ) -> tuple[list[Track], float]:
+        """Fallback to SoundCloud across ranked candidates and return (tracks, best_score)."""
         search_queries, anchor_tokens, all_core_tokens = cls._build_search_candidates(
             search_query, author_hint=author_hint
         )
@@ -964,19 +1013,21 @@ class YTDLPExtractor:
                         anchor_tokens,
                         all_core_tokens,
                         strict_match=strict_match,
+                        requested_text=search_query,
                     )
                     if strict_match and score < 0.40:
+                        continue
+                    if not strict_match and score <= 0.0:
                         continue
                     if score > best_score:
                         best_score = score
                         best_entry = entry
-                if best_entry is not None and best_score >= 0.70:
+                if best_entry is not None and best_score >= 0.85:
                     break
 
         if best_entry is None:
-            return []
+            return [], -1.0
 
-        logger.info("Resolved via SoundCloud (score=%.2f): %s", best_score, best_entry.get("title"))
         tracks = cls._info_to_tracks(
             best_entry,
             is_url=False,
@@ -986,6 +1037,28 @@ class YTDLPExtractor:
         )
         for t in tracks:
             t.source = "soundcloud"
+        return tracks, best_score
+
+    @classmethod
+    def _soundcloud_fallback(
+        cls,
+        search_query: str,
+        requester_id: int,
+        requester_name: str,
+        *,
+        strict_match: bool = False,
+        author_hint: Optional[str] = None,
+    ) -> list[Track]:
+        """Fallback to SoundCloud across ranked candidates, filtering out 30s Go+ previews."""
+        tracks, score = cls._soundcloud_fallback_scored(
+            search_query,
+            requester_id,
+            requester_name,
+            strict_match=strict_match,
+            author_hint=author_hint,
+        )
+        if tracks:
+            logger.info("Resolved via SoundCloud (score=%.2f): %s", score, tracks[0].title)
         return tracks
 
     @classmethod
@@ -997,7 +1070,7 @@ class YTDLPExtractor:
         requester_id: int,
         requester_name: str,
     ) -> list[Track]:
-        """Multi-layer cloud resolution: Invidious proxy (YT URLs) + JioSaavn + SoundCloud + Invidious search."""
+        """Multi-layer cloud resolution: Invidious proxy (YT URLs) + best of JioSaavn/SoundCloud + Invidious search."""
         is_yt_url = is_url and any(h in search_target.lower() for h in ("youtube.com", "youtu.be"))
         video_id = cls._extract_youtube_id(search_target) if is_yt_url else None
         lookup_query = query
@@ -1021,9 +1094,11 @@ class YTDLPExtractor:
             author_hint = oembed.get("author_name")
             override_url = search_target
 
-        # JioSaavn 320kbps studio audio (instant, never bot-blocked)
+        # 1. JioSaavn 320kbps studio audio (instant, never bot-blocked)
+        saavn_tracks: list[Track] = []
+        saavn_score = -1.0
         try:
-            tracks = cls._saavn_search(
+            saavn_tracks, saavn_score = cls._saavn_search_scored(
                 lookup_query,
                 requester_id,
                 requester_name,
@@ -1031,26 +1106,61 @@ class YTDLPExtractor:
                 override_webpage_url=override_url,
                 author_hint=author_hint,
             )
-            if tracks:
-                return tracks
+            if saavn_tracks and saavn_score >= 0.85:
+                logger.info(
+                    "Resolved via JioSaavn (score=%.2f): %s (%ss)",
+                    saavn_score,
+                    saavn_tracks[0].title,
+                    saavn_tracks[0].duration,
+                )
+                return saavn_tracks
         except Exception as saavn_exc:
             logger.warning("JioSaavn lookup failed for '%s': %s", lookup_query, saavn_exc)
 
-        # SoundCloud full-length non-preview fallback
+        # 2. Check SoundCloud when JioSaavn missed or returned a weaker/derivative match
+        sc_tracks: list[Track] = []
+        sc_score = -1.0
         try:
-            sc_tracks = cls._soundcloud_fallback(
+            sc_tracks, sc_score = cls._soundcloud_fallback_scored(
                 lookup_query,
                 requester_id,
                 requester_name,
                 strict_match=is_yt_url,
                 author_hint=author_hint,
             )
-            if sc_tracks:
-                return sc_tracks
         except Exception as sc_exc:
             logger.warning("SoundCloud fallback failed for '%s': %s", lookup_query, sc_exc)
 
-        # For text queries not found on JioSaavn/SoundCloud, search YouTube via Invidious proxy
+        if saavn_tracks and sc_tracks:
+            if sc_score > saavn_score:
+                logger.info(
+                    "Resolved via SoundCloud (score=%.2f > JioSaavn %.2f): %s",
+                    sc_score,
+                    saavn_score,
+                    sc_tracks[0].title,
+                )
+                return sc_tracks
+            logger.info(
+                "Resolved via JioSaavn (score=%.2f >= SoundCloud %.2f): %s (%ss)",
+                saavn_score,
+                sc_score,
+                saavn_tracks[0].title,
+                saavn_tracks[0].duration,
+            )
+            return saavn_tracks
+        if saavn_tracks:
+            logger.info(
+                "Resolved via JioSaavn (score=%.2f): %s (%ss)",
+                saavn_score,
+                saavn_tracks[0].title,
+                saavn_tracks[0].duration,
+            )
+            return saavn_tracks
+        if sc_tracks:
+            logger.info("Resolved via SoundCloud (score=%.2f): %s", sc_score, sc_tracks[0].title)
+            return sc_tracks
+
+        # 3. For text queries not found on JioSaavn/SoundCloud, search YouTube via Invidious proxy
         if not is_yt_url:
             inv_results = cls._invidious_search(lookup_query, requester_id, requester_name)
             if inv_results:
