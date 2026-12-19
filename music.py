@@ -9,6 +9,7 @@ import os
 import random
 import re
 import shutil
+import ssl
 import tempfile
 import time
 import urllib.parse
@@ -37,10 +38,88 @@ YOUTUBE_HOSTS = {
     "youtu.be",
 }
 
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 FFMPEG_BEFORE_OPTIONS = (
     "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 )
 FFMPEG_OPTIONS = "-vn"
+
+INVIDIOUS_SEED_INSTANCES: tuple[str, ...] = ("yt.chocolatemoo53.com",)
+INVIDIOUS_INSTANCES_API = "https://api.invidious.io/instances.json?sort_by=health"
+INVIDIOUS_PREFERRED_ITAGS: tuple[str, ...] = ("251", "140", "250", "249", "139")
+
+FILLER_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "on", "in", "at", "by", "to", "of", "the", "and", "for", "from", "with",
+        "my", "is", "it", "me", "be", "am", "are", "was", "ya", "ka", "ki", "ke",
+        "ko", "se", "hai", "aur", "minutes", "minute", "min", "mins", "hours",
+        "hour", "hr", "hrs", "seconds", "second", "sec", "secs", "repeat", "loop",
+        "non", "stop", "nonstop", "mix", "remix", "version", "special", "slowed",
+        "reverb", "lofi", "bass", "boosted", "extended", "full", "new", "latest",
+        "best", "top", "trending", "viral", "status", "whatsapp", "short", "shorts",
+        "cover", "mashup", "edit", "flip", "prod", "produced", "dir", "directed",
+        "mixed", "mastered", "feat", "ft", "vs", "official", "music", "video",
+        "audio", "lyric", "lyrics", "lyrical", "hd", "uhd", "4k", "song", "songs",
+        "track", "tracks", "record", "records", "label", "production", "productions",
+        "studio", "studios", "channel", "visualiser", "visualizer", "clean",
+    }
+)
+
+GENERIC_AUTHOR_MARKERS: tuple[str, ...] = (
+    "production", "records", "record", "music", "studio", "studios", "label",
+    "t-series", "zeemusic", "sony", "channel", "edits", "clips", "status",
+    "beats", "official", "entertainment", "topic", "lyrics", "lofi", "mix",
+)
+
+
+def _build_ffmpeg_before_options(http_headers: Optional[dict[str, str]] = None) -> str:
+    """Attach User-Agent and extra HTTP headers safely so proxied audio CDNs never 403."""
+    parts = [FFMPEG_BEFORE_OPTIONS]
+    if http_headers:
+        ua = ""
+        extra_lines: list[str] = []
+        for k, v in http_headers.items():
+            key = str(k).strip()
+            val = str(v).replace("\r", "").replace("\n", "").strip()
+            if not key or not val:
+                continue
+            if key.lower() == "user-agent":
+                ua = val
+            elif key.lower() in {"referer", "origin", "cookie", "authorization"}:
+                extra_lines.append(f"{key}: {val}")
+        if ua:
+            safe_ua = ua.replace('"', "")
+            parts.append(f'-user_agent "{safe_ua}"')
+        if extra_lines:
+            header_blob = "".join(f"{line}\r\n" for line in extra_lines).replace('"', "")
+            parts.append(f'-headers "{header_blob}"')
+    return " ".join(parts)
+
+
+def _format_user_error(exc: Exception) -> str:
+    """Keep Discord error messages concise and helpful instead of dumping raw wiki walls."""
+    raw = str(exc).strip()
+    low = raw.lower()
+    if any(
+        marker in low
+        for marker in (
+            "sign in to confirm",
+            "failed to extract any player response",
+            "bot check",
+        )
+    ):
+        return (
+            "YouTube ne cloud IP block kiya hua hai aur ye video Invidious / JioSaavn / "
+            "SoundCloud par nahi mila. Song ka naam type karke try karo (e.g. `/play Alfaaz Hamza Malik`)."
+        )
+    if len(raw) > 220:
+        return raw[:217] + "..."
+    return raw
 
 
 def _resolve_cookiefile() -> Optional[str]:
@@ -135,6 +214,9 @@ class Track:
     uploader: Optional[str] = None
     stream_url: Optional[str] = None
     http_headers: dict[str, str] = field(default_factory=dict)
+    source: str = "youtube"
+    youtube_id: Optional[str] = None
+    stream_fetched_at: float = 0.0
 
     @property
     def duration_text(self) -> str:
@@ -142,9 +224,15 @@ class Track:
 
 
 class YTDLPExtractor:
-    """Fast multi-source audio resolver (JioSaavn 320kbps + YouTube + SoundCloud non-preview)."""
+    """Multi-source audio resolver (Invidious proxy + JioSaavn 320kbps + SoundCloud + yt-dlp)."""
 
     _yt_blocked_until: float = 0.0
+    _ssl_ctx = ssl.create_default_context()
+    _invidious_hosts: list[str] = list(INVIDIOUS_SEED_INSTANCES)
+    _invidious_hosts_updated_at: float = 0.0
+    _invidious_preferred_host: Optional[str] = None
+    _invidious_preferred_until: float = 0.0
+    _invidious_bad_hosts: dict[str, float] = {}
 
     @staticmethod
     def _is_url(query: str) -> bool:
@@ -152,12 +240,46 @@ class YTDLPExtractor:
 
     @classmethod
     def _prefer_cloud_fast_path(cls) -> bool:
-        """On Render without YouTube cookies (or after a recent YT IP block), use fast JioSaavn first."""
+        """On Render without YouTube cookies (or after a recent YT IP block), avoid blocked direct YT calls."""
         if _COOKIE_FILE:
             return False
         if os.getenv("RENDER", "").strip().lower() == "true":
             return True
         return time.monotonic() < cls._yt_blocked_until
+
+    @staticmethod
+    def _extract_youtube_id(url: str) -> Optional[str]:
+        parsed = urllib.parse.urlparse(url.strip())
+        host = parsed.netloc.lower()
+        if host not in YOUTUBE_HOSTS:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        if host == "youtu.be":
+            seg = parsed.path.strip("/").split("/")[0]
+            return seg or None
+        for prefix in ("/shorts/", "/embed/", "/live/"):
+            if parsed.path.startswith(prefix):
+                seg = parsed.path.split(prefix, 1)[1].split("/")[0]
+                return seg or None
+        if "v" in qs and qs["v"]:
+            return qs["v"][0]
+        return None
+
+    @staticmethod
+    def _extract_playlist_id(url: str) -> Optional[str]:
+        parsed = urllib.parse.urlparse(url.strip())
+        host = parsed.netloc.lower()
+        if host not in YOUTUBE_HOSTS:
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        list_id = qs.get("list", [""])[0]
+        if not list_id:
+            return None
+        if list_id.startswith(("RD", "LM", "WL", "LL")) or "start_radio" in qs:
+            return None
+        if parsed.path.rstrip("/") == "/playlist":
+            return list_id
+        return None
 
     @staticmethod
     def _normalize_url(url: str) -> tuple[str, bool]:
@@ -202,7 +324,7 @@ class YTDLPExtractor:
 
     @staticmethod
     def _clean_search_title(title: str) -> str:
-        """Clean a YouTube video title while preserving artist names for exact matching."""
+        """Clean a YouTube video title while preserving song + artist names."""
         s = html.unescape(title)
         s = re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", s)
         s = re.sub(r"#\w+", " ", s)
@@ -212,16 +334,29 @@ class YTDLPExtractor:
             s,
             flags=re.IGNORECASE,
         )
-        s = re.sub(r"[|•·/\\\-–—.,!?]+", " ", s)
         s = re.sub(
-            r"\b(official|music|video|audio|lyric|lyrics|lyrical|4k|hd|uhd|full\s*song|full\s*video|new\s*song|latest\s*song|song|ft\.?|feat\.?|prod\.?|records?|record|music\s*label|t-series|zeemusic|sony\s*music|kripa|special\s*version)\b",
+            r"\b\d+\s*(?:minutes?|mins?|hours?|hrs?|seconds?|secs?)\s*(?:on\s+repeat|loop|mix|non\s*-?\s*stop|version|repeat)?\b",
             " ",
             s,
             flags=re.IGNORECASE,
         )
+        s = re.sub(
+            r"\b(?:on\s+repeat|non\s*-?\s*stop|slowed\s*(?:\+|&|and|n)?\s*reverb|special\s+version)\b",
+            " ",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"[|•·/\\\-–—.,!?&+]+", " ", s)
+        s = re.sub(
+            r"\b(official|music|video|audio|lyric|lyrics|lyrical|4k|hd|uhd|full\s*song|full\s*video|new\s*song|latest\s*song|song|ft\.?|feat\.?|prod\.?|records?|record|music\s*label|t-series|zeemusic|sony\s*music|kripa|visualiser|visualizer|whatsapp|status)\b",
+            " ",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"\s+[xX]\s+", " ", f" {s} ")
         s = re.sub(r"\s+", " ", s).strip(" -–—:")
         words = s.split()
-        return " ".join(words[:8]) if words else title.strip()
+        return " ".join(words[:12]) if words else ""
 
     @staticmethod
     def _tokenize(text: str) -> set[str]:
@@ -229,6 +364,321 @@ class YTDLPExtractor:
             w for w in re.findall(r"[a-z0-9]+", html.unescape(text).lower())
             if len(w) >= 2
         }
+
+    @classmethod
+    def _core_tokens(cls, text: str) -> set[str]:
+        raw = cls._tokenize(text)
+        filtered = {
+            w
+            for w in raw
+            if w not in FILLER_STOP_WORDS
+            and not (w.isdigit() and (len(w) <= 2 or w.startswith(("201", "202", "199"))))
+        }
+        return filtered
+
+    @classmethod
+    def _is_generic_author(cls, author: Optional[str]) -> bool:
+        if not author:
+            return True
+        low = author.lower()
+        return any(m in low for m in GENERIC_AUTHOR_MARKERS)
+
+    @classmethod
+    def _build_search_candidates(
+        cls,
+        raw_title: str,
+        author_hint: Optional[str] = None,
+    ) -> tuple[list[str], set[str], set[str]]:
+        """Build ranked, deduplicated search queries plus (anchor_tokens, all_core_tokens)."""
+        unescaped = html.unescape(raw_title or "").strip()
+        raw_segments = [seg.strip() for seg in re.split(r"[|•·–—]+|\s+-\s+", unescaped) if seg.strip()]
+        clean_segments: list[str] = []
+        for seg in raw_segments:
+            c = cls._clean_search_title(seg)
+            if c and cls._core_tokens(c):
+                clean_segments.append(c)
+
+        full_cleaned = cls._clean_search_title(unescaped)
+        if not full_cleaned:
+            full_cleaned = " ".join(clean_segments) or unescaped
+
+        anchor_tokens = cls._core_tokens(clean_segments[0]) if clean_segments else cls._core_tokens(full_cleaned)
+        all_core_tokens = cls._core_tokens(full_cleaned)
+        if not all_core_tokens:
+            all_core_tokens = cls._tokenize(full_cleaned)
+
+        candidates: list[str] = []
+        if len(clean_segments) >= 2:
+            # Prefer "Song Artist" (e.g. "Alfaaz Hamza Malik Zain Zohaib") first
+            candidates.append(f"{clean_segments[0]} {clean_segments[1]}")
+            second_words = clean_segments[1].split()
+            if len(second_words) > 2:
+                candidates.append(f"{clean_segments[0]} {' '.join(second_words[:2])}")
+        if full_cleaned:
+            candidates.append(full_cleaned)
+        if author_hint and not cls._is_generic_author(author_hint):
+            clean_author = cls._clean_search_title(author_hint)
+            author_tokens = cls._core_tokens(clean_author)
+            if clean_author and author_tokens and not author_tokens.issubset(all_core_tokens):
+                base_seg = clean_segments[0] if clean_segments else full_cleaned
+                candidates.append(f"{base_seg} {clean_author}")
+        words = full_cleaned.split()
+        if len(words) > 4:
+            candidates.append(" ".join(words[:4]))
+        if clean_segments and len(clean_segments[0]) >= 4:
+            candidates.append(clean_segments[0])
+
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for q in candidates:
+            q_norm = re.sub(r"\s+", " ", q).strip()
+            if q_norm and q_norm.lower() not in seen:
+                seen.add(q_norm.lower())
+                deduped.append(q_norm)
+        return deduped, anchor_tokens, all_core_tokens
+
+    @classmethod
+    def _score_candidate(
+        cls,
+        candidate_text: str,
+        anchor_tokens: set[str],
+        all_core_tokens: set[str],
+        *,
+        strict_match: bool,
+    ) -> float:
+        """Score a candidate using core song/artist tokens; reject filler-only false matches."""
+        cand_tokens = cls._tokenize(candidate_text)
+        if not all_core_tokens:
+            return 0.0
+        matched = all_core_tokens & cand_tokens
+        if not matched:
+            return 0.0
+        if strict_match:
+            if anchor_tokens and not (anchor_tokens & cand_tokens):
+                return 0.0
+            if len(all_core_tokens) >= 2 and len(matched) < 2:
+                return 0.0
+        return len(matched) / len(all_core_tokens)
+
+    @classmethod
+    def _http_get_json(cls, url: str, timeout: int = 6) -> dict | list:
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout, context=cls._ssl_ctx) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    @classmethod
+    def _get_invidious_hosts(cls) -> list[str]:
+        """Return candidate healthy Invidious API hosts, refreshed dynamically from api.invidious.io."""
+        now = time.monotonic()
+        if now - cls._invidious_hosts_updated_at > 1800:
+            cls._invidious_hosts_updated_at = now
+            hosts: list[str] = []
+            try:
+                data = cls._http_get_json(INVIDIOUS_INSTANCES_API, timeout=6)
+                if isinstance(data, list):
+                    for entry in data:
+                        if not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[1], dict):
+                            continue
+                        host, meta = str(entry[0]).strip(), entry[1]
+                        if meta.get("type") == "https" and meta.get("api") is True and host:
+                            hosts.append(host)
+            except Exception as exc:
+                logger.debug("Invidious instance list refresh failed: %s", exc)
+            for seed in INVIDIOUS_SEED_INSTANCES:
+                if seed not in hosts:
+                    hosts.append(seed)
+            if hosts:
+                cls._invidious_hosts = hosts
+
+        ordered: list[str] = []
+        if (
+            cls._invidious_preferred_host
+            and now < cls._invidious_preferred_until
+            and cls._invidious_bad_hosts.get(cls._invidious_preferred_host, 0.0) <= now
+        ):
+            ordered.append(cls._invidious_preferred_host)
+        for h in cls._invidious_hosts:
+            if h not in ordered and cls._invidious_bad_hosts.get(h, 0.0) <= now:
+                ordered.append(h)
+        if not ordered:
+            # All hosts temporarily cooled down — try seed host once
+            ordered = list(INVIDIOUS_SEED_INSTANCES)
+        return ordered
+
+    @classmethod
+    def _probe_stream_url(cls, url: str, headers: Optional[dict[str, str]] = None, timeout: int = 5) -> bool:
+        """Verify stream URL serves actual media bytes (200/206 audio/video), not 403 or HTML."""
+        req_headers = {"User-Agent": BROWSER_USER_AGENT, "Range": "bytes=0-63"}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=cls._ssl_ctx) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                chunk = resp.read(64)
+                if status not in (200, 206) or not chunk:
+                    return False
+                if ctype and not any(
+                    ok in ctype for ok in ("audio/", "video/", "application/octet-stream")
+                ):
+                    return False
+                return True
+        except Exception as exc:
+            logger.debug("Stream probe failed for %s: %s", url[:80], exc)
+            return False
+
+    @staticmethod
+    def _pick_invidious_audio_format(adaptive_formats: list[dict]) -> Optional[dict]:
+        audio = [f for f in adaptive_formats if str(f.get("type") or "").startswith("audio/")]
+        if not audio:
+            return None
+        for preferred_itag in INVIDIOUS_PREFERRED_ITAGS:
+            match = next((f for f in audio if str(f.get("itag")) == preferred_itag), None)
+            if match:
+                return match
+        return max(audio, key=lambda f: int(f.get("bitrate") or 0) if str(f.get("bitrate") or "").isdigit() else 0)
+
+    @staticmethod
+    def _pick_invidious_thumbnail(thumbnails: list[dict], video_id: str) -> str:
+        for pref in ("high", "medium", "sddefault", "default"):
+            for t in thumbnails:
+                if t.get("quality") == pref and str(t.get("url") or "").startswith("https://"):
+                    return str(t["url"])
+        return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+
+    @classmethod
+    def _invidious_resolve_video(
+        cls,
+        video_id: str,
+        requester_id: int,
+        requester_name: str,
+        override_webpage_url: Optional[str] = None,
+    ) -> Optional[Track]:
+        """Resolve exact YouTube video/Short audio via healthy Invidious proxied stream (`local=true`)."""
+        headers = {"User-Agent": BROWSER_USER_AGENT}
+        for host in cls._get_invidious_hosts()[:4]:
+            try:
+                data = cls._http_get_json(f"https://{host}/api/v1/videos/{video_id}", timeout=7)
+                if not isinstance(data, dict):
+                    continue
+                audio_fmt = cls._pick_invidious_audio_format(data.get("adaptiveFormats") or [])
+                if not audio_fmt or not audio_fmt.get("itag"):
+                    continue
+                itag = str(audio_fmt["itag"])
+                proxy_url = f"https://{host}/latest_version?id={video_id}&itag={itag}&local=true"
+                if not cls._probe_stream_url(proxy_url, headers=headers, timeout=6):
+                    logger.warning("Invidious proxy probe rejected %s on %s", video_id, host)
+                    cls._invidious_bad_hosts[host] = time.monotonic() + 600
+                    continue
+
+                cls._invidious_preferred_host = host
+                cls._invidious_preferred_until = time.monotonic() + 900
+                length_raw = data.get("lengthSeconds")
+                duration = int(length_raw) if str(length_raw or "").isdigit() else None
+                title = html.unescape(str(data.get("title") or "YouTube Audio")).strip()
+                author = html.unescape(str(data.get("author") or "YouTube")).strip()
+                thumb = cls._pick_invidious_thumbnail(data.get("videoThumbnails") or [], video_id)
+                logger.info(
+                    "Resolved via Invidious (%s, itag=%s): %s (%ss)",
+                    host,
+                    itag,
+                    title,
+                    duration,
+                )
+                return Track(
+                    title=title,
+                    webpage_url=override_webpage_url or f"https://www.youtube.com/watch?v={video_id}",
+                    requester_id=requester_id,
+                    requester_name=requester_name,
+                    duration=duration,
+                    thumbnail=thumb,
+                    uploader=author,
+                    stream_url=proxy_url,
+                    http_headers=dict(headers),
+                    source="invidious",
+                    youtube_id=video_id,
+                    stream_fetched_at=time.monotonic(),
+                )
+            except Exception as exc:
+                logger.warning("Invidious video lookup failed on %s for %s: %s", host, video_id, exc)
+                cls._invidious_bad_hosts[host] = time.monotonic() + 600
+        return None
+
+    @classmethod
+    def _invidious_resolve_playlist(
+        cls,
+        list_id: str,
+        requester_id: int,
+        requester_name: str,
+        max_playlist_items: int,
+    ) -> list[Track]:
+        """Resolve YouTube playlists via Invidious API (tracks resolved lazily on play)."""
+        for host in cls._get_invidious_hosts()[:3]:
+            try:
+                data = cls._http_get_json(f"https://{host}/api/v1/playlists/{list_id}", timeout=8)
+                if not isinstance(data, dict):
+                    continue
+                videos = data.get("videos") or []
+                tracks: list[Track] = []
+                for v in videos[:max_playlist_items]:
+                    vid = v.get("videoId")
+                    if not vid:
+                        continue
+                    length_raw = v.get("lengthSeconds")
+                    duration = int(length_raw) if str(length_raw or "").isdigit() else None
+                    tracks.append(
+                        Track(
+                            title=html.unescape(str(v.get("title") or "Unknown Title")).strip(),
+                            webpage_url=f"https://www.youtube.com/watch?v={vid}",
+                            requester_id=requester_id,
+                            requester_name=requester_name,
+                            duration=duration,
+                            thumbnail=cls._pick_invidious_thumbnail(v.get("videoThumbnails") or [], str(vid)),
+                            uploader=html.unescape(str(v.get("author") or "YouTube")).strip(),
+                            stream_url=None,
+                            http_headers={"User-Agent": BROWSER_USER_AGENT},
+                            source="invidious",
+                            youtube_id=str(vid),
+                        )
+                    )
+                if tracks:
+                    cls._invidious_preferred_host = host
+                    cls._invidious_preferred_until = time.monotonic() + 900
+                    logger.info("Resolved %d playlist track(s) via Invidious (%s).", len(tracks), host)
+                    return tracks
+            except Exception as exc:
+                logger.warning("Invidious playlist lookup failed on %s for %s: %s", host, list_id, exc)
+                cls._invidious_bad_hosts[host] = time.monotonic() + 600
+        return []
+
+    @classmethod
+    def _invidious_search(
+        cls,
+        query: str,
+        requester_id: int,
+        requester_name: str,
+    ) -> list[Track]:
+        """Search YouTube via Invidious API and return the first playable proxied video track."""
+        encoded = urllib.parse.urlencode({"q": query, "type": "video"})
+        for host in cls._get_invidious_hosts()[:3]:
+            try:
+                results = cls._http_get_json(f"https://{host}/api/v1/search?{encoded}", timeout=7)
+                if not isinstance(results, list):
+                    continue
+                for item in results[:3]:
+                    if not isinstance(item, dict) or item.get("type") != "video":
+                        continue
+                    vid = item.get("videoId")
+                    if not vid:
+                        continue
+                    track = cls._invidious_resolve_video(str(vid), requester_id, requester_name)
+                    if track:
+                        return [track]
+            except Exception as exc:
+                logger.warning("Invidious search failed on %s for '%s': %s", host, query, exc)
+                cls._invidious_bad_hosts[host] = time.monotonic() + 600
+        return []
 
     @staticmethod
     def _fetch_youtube_oembed(video_url: str) -> Optional[dict]:
@@ -265,71 +715,83 @@ class YTDLPExtractor:
         *,
         strict_match: bool = False,
         override_webpage_url: Optional[str] = None,
+        author_hint: Optional[str] = None,
     ) -> list[Track]:
         """Search JioSaavn for full-length studio audio (320kbps/160kbps, ~0.2s)."""
-        cleaned = cls._clean_search_title(query)
-        q_tokens = cls._tokenize(cleaned)
-        api_url = "https://www.jiosaavn.com/api.php?" + urllib.parse.urlencode(
-            {
-                "__call": "search.getResults",
-                "_format": "json",
-                "_marker": "0",
-                "api_version": "4",
-                "ctx": "web6dot0",
-                "n": "5",
-                "p": "1",
-                "q": cleaned,
-            }
+        search_queries, anchor_tokens, all_core_tokens = cls._build_search_candidates(
+            query, author_hint=author_hint
         )
-        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-        results = data.get("results") or []
         best_track: Optional[Track] = None
         best_score = -1.0
 
-        for idx, song in enumerate(results):
-            mi = song.get("more_info") or {}
-            enc = mi.get("encrypted_media_url")
-            if not enc:
-                continue
-
-            title = html.unescape(song.get("title") or "").strip()
-            artists = ", ".join(
-                html.unescape(a.get("name", ""))
-                for a in (mi.get("artistMap") or {}).get("primary_artists", [])
-                if a.get("name")
+        for saavn_q in search_queries[:5]:
+            api_url = "https://www.jiosaavn.com/api.php?" + urllib.parse.urlencode(
+                {
+                    "__call": "search.getResults",
+                    "_format": "json",
+                    "_marker": "0",
+                    "api_version": "4",
+                    "ctx": "web6dot0",
+                    "n": "8",
+                    "p": "1",
+                    "q": saavn_q,
+                }
             )
-            cand_tokens = cls._tokenize(f"{title} {artists}")
-            overlap = len(q_tokens & cand_tokens) / max(len(q_tokens), 1)
-            # Slight preference for earlier JioSaavn relevance rank
-            score = overlap - (idx * 0.03)
+            try:
+                data = cls._http_get_json(api_url, timeout=6)
+            except Exception as exc:
+                logger.warning("JioSaavn request failed for '%s': %s", saavn_q, exc)
+                continue
+            results = data.get("results") if isinstance(data, dict) else []
+            for idx, song in enumerate(results or []):
+                mi = song.get("more_info") or {}
+                enc = mi.get("encrypted_media_url")
+                if not enc:
+                    continue
 
-            if score > best_score:
-                has_320 = str(mi.get("320kbps", "")).lower() == "true"
-                stream_url = cls._decrypt_saavn_url(enc, has_320)
-                duration_raw = mi.get("duration")
-                duration = int(duration_raw) if str(duration_raw or "").isdigit() else None
-                thumb = (song.get("image") or "").replace("150x150", "500x500") or None
-                display_title = f"{title} — {artists}" if artists else (title or cleaned)
-
-                best_score = score
-                best_track = Track(
-                    title=display_title,
-                    webpage_url=override_webpage_url or song.get("perma_url") or stream_url,
-                    requester_id=requester_id,
-                    requester_name=requester_name,
-                    duration=duration,
-                    thumbnail=thumb,
-                    uploader=artists or mi.get("label") or "JioSaavn",
-                    stream_url=stream_url,
+                title = html.unescape(song.get("title") or "").strip()
+                artists = ", ".join(
+                    html.unescape(a.get("name", ""))
+                    for a in (mi.get("artistMap") or {}).get("primary_artists", [])
+                    if a.get("name")
                 )
+                raw_score = cls._score_candidate(
+                    f"{title} {artists}",
+                    anchor_tokens,
+                    all_core_tokens,
+                    strict_match=strict_match,
+                )
+                if strict_match and raw_score < 0.40:
+                    continue
+                # Slight preference for earlier JioSaavn relevance rank
+                score = raw_score - (idx * 0.02)
+
+                if score > best_score:
+                    has_320 = str(mi.get("320kbps", "")).lower() == "true"
+                    stream_url = cls._decrypt_saavn_url(enc, has_320)
+                    duration_raw = mi.get("duration")
+                    duration = int(duration_raw) if str(duration_raw or "").isdigit() else None
+                    thumb = (song.get("image") or "").replace("150x150", "500x500") or None
+                    display_title = f"{title} — {artists}" if artists else (title or saavn_q)
+
+                    best_score = score
+                    best_track = Track(
+                        title=display_title,
+                        webpage_url=override_webpage_url or song.get("perma_url") or stream_url,
+                        requester_id=requester_id,
+                        requester_name=requester_name,
+                        duration=duration,
+                        thumbnail=thumb,
+                        uploader=artists or mi.get("label") or "JioSaavn",
+                        stream_url=stream_url,
+                        http_headers={"User-Agent": BROWSER_USER_AGENT},
+                        source="saavn",
+                        stream_fetched_at=time.monotonic(),
+                    )
+            if best_track is not None and best_score >= 0.70:
+                break
 
         if best_track is None:
-            return []
-        if strict_match and best_score < 0.35:
-            logger.info("JioSaavn best score %.2f too low for '%s'; skipping.", best_score, cleaned)
             return []
         logger.info("Resolved via JioSaavn (score=%.2f): %s (%ss)", best_score, best_track.title, best_track.duration)
         return [best_track]
@@ -421,6 +883,11 @@ class YTDLPExtractor:
             if not thumbnail and item.get("thumbnails"):
                 thumbnail = item["thumbnails"][-1].get("url")
 
+            headers = dict(item.get("http_headers") or {})
+            if "User-Agent" not in headers and "user-agent" not in {k.lower() for k in headers}:
+                headers["User-Agent"] = BROWSER_USER_AGENT
+            extractor_key = str(item.get("extractor_key") or item.get("ie_key") or "").lower()
+            source = "soundcloud" if "soundcloud" in extractor_key or "soundcloud.com" in webpage_url.lower() else "youtube"
             tracks.append(
                 Track(
                     title=override_title or item.get("title") or "Unknown Title",
@@ -431,7 +898,10 @@ class YTDLPExtractor:
                     thumbnail=thumbnail,
                     uploader=item.get("uploader") or item.get("channel"),
                     stream_url=stream_url,
-                    http_headers=dict(item.get("http_headers") or {}),
+                    http_headers=headers,
+                    source=source,
+                    youtube_id=cls._extract_youtube_id(webpage_url) if source == "youtube" else None,
+                    stream_fetched_at=time.monotonic() if stream_url else 0.0,
                 )
             )
         return tracks
@@ -446,27 +916,10 @@ class YTDLPExtractor:
         strict_match: bool = False,
         author_hint: Optional[str] = None,
     ) -> list[Track]:
-        """Fallback to SoundCloud, preferring full-length non-preview tracks (>45s)."""
-        cleaned = cls._clean_search_title(search_query)
-        q_tokens = cls._tokenize(cleaned)
-        candidates: list[str] = [cleaned]
-        words = cleaned.split()
-        if len(words) > 4:
-            candidates.append(" ".join(words[:4]))
-        if author_hint:
-            clean_author = cls._clean_search_title(author_hint)
-            author_tokens = cls._tokenize(clean_author)
-            if clean_author and author_tokens and not author_tokens.issubset(q_tokens):
-                candidates.append(f"{clean_author} {cleaned}")
-
-        seen: set[str] = set()
-        search_queries: list[str] = []
-        for q in candidates:
-            q_norm = q.strip()
-            if q_norm and q_norm.lower() not in seen:
-                seen.add(q_norm.lower())
-                search_queries.append(q_norm)
-
+        """Fallback to SoundCloud across ranked candidates, filtering out 30s Go+ previews."""
+        search_queries, anchor_tokens, all_core_tokens = cls._build_search_candidates(
+            search_query, author_hint=author_hint
+        )
         opts = {
             "format": "bestaudio/best",
             "noplaylist": True,
@@ -474,49 +927,66 @@ class YTDLPExtractor:
             "no_warnings": True,
             "nocheckcertificate": True,
             "geo_bypass": True,
+            "ignoreerrors": True,
             "socket_timeout": 10,
+            "retries": 1,
         }
 
-        entries: list[dict] = []
+        best_entry: Optional[dict] = None
+        best_score = -1.0
         with yt_dlp.YoutubeDL(opts) as ydl:
-            for sc_query in search_queries:
+            for sc_query in search_queries[:5]:
                 logger.info("Falling back to SoundCloud search for: '%s'", sc_query)
-                info = ydl.extract_info(f"scsearch5:{sc_query}", download=False)
+                try:
+                    info = ydl.extract_info(f"scsearch5:{sc_query}", download=False)
+                except Exception as exc:
+                    logger.warning("SoundCloud search failed for '%s': %s", sc_query, exc)
+                    continue
                 entries = [e for e in (info.get("entries") or []) if e] if info else []
-                if entries:
+                if not entries:
+                    continue
+
+                full_entries = [
+                    e
+                    for e in entries
+                    if isinstance(e, dict)
+                    and e.get("url")
+                    and (e.get("duration") or 0) > 45
+                    and "preview" not in (e.get("url") or "").lower()
+                    and not e.get("drm")
+                ]
+                pool = full_entries if full_entries else [
+                    e for e in entries if isinstance(e, dict) and e.get("url") and not e.get("drm")
+                ]
+                for entry in pool:
+                    score = cls._score_candidate(
+                        f"{entry.get('title') or ''} {entry.get('uploader') or entry.get('channel') or ''}",
+                        anchor_tokens,
+                        all_core_tokens,
+                        strict_match=strict_match,
+                    )
+                    if strict_match and score < 0.40:
+                        continue
+                    if score > best_score:
+                        best_score = score
+                        best_entry = entry
+                if best_entry is not None and best_score >= 0.70:
                     break
 
-        if not entries:
+        if best_entry is None:
             return []
 
-        # Filter out 30-second SoundCloud Go+ previews first
-        full_entries = [
-            e
-            for e in entries
-            if (e.get("duration") or 0) > 45 and "preview" not in (e.get("url") or "").lower()
-        ]
-        pool = full_entries if full_entries else entries
-
-        def _score(entry: dict) -> float:
-            cand_tokens = cls._tokenize(
-                f"{entry.get('title') or ''} {entry.get('uploader') or entry.get('channel') or ''}"
-            )
-            return len(q_tokens & cand_tokens) / max(len(q_tokens), 1)
-
-        chosen = max(pool, key=_score)
-        best_score = _score(chosen)
-        if strict_match and best_score < 0.35:
-            logger.info("SoundCloud best score %.2f too low for '%s'; skipping.", best_score, cleaned)
-            return []
-
-        logger.info("Resolved via SoundCloud (score=%.2f): %s", best_score, chosen.get("title"))
-        return cls._info_to_tracks(
-            chosen,
+        logger.info("Resolved via SoundCloud (score=%.2f): %s", best_score, best_entry.get("title"))
+        tracks = cls._info_to_tracks(
+            best_entry,
             is_url=False,
             requester_id=requester_id,
             requester_name=requester_name,
             max_playlist_items=1,
         )
+        for t in tracks:
+            t.source = "soundcloud"
+        return tracks
 
     @classmethod
     def _fast_cloud_resolve(
@@ -527,13 +997,23 @@ class YTDLPExtractor:
         requester_id: int,
         requester_name: str,
     ) -> list[Track]:
-        """Fast <1s resolution via JioSaavn (320kbps full tracks) with SoundCloud non-preview fallback."""
+        """Multi-layer cloud resolution: Invidious proxy (YT URLs) + JioSaavn + SoundCloud + Invidious search."""
+        is_yt_url = is_url and any(h in search_target.lower() for h in ("youtube.com", "youtu.be"))
+        video_id = cls._extract_youtube_id(search_target) if is_yt_url else None
         lookup_query = query
         override_url: Optional[str] = None
         author_hint: Optional[str] = None
-        is_yt_url = is_url and any(h in search_target.lower() for h in ("youtube.com", "youtu.be"))
 
-        if is_yt_url:
+        # For explicit YouTube URLs / Shorts, try exact Invidious proxied audio first
+        if is_yt_url and video_id:
+            inv_track = cls._invidious_resolve_video(
+                video_id,
+                requester_id,
+                requester_name,
+                override_webpage_url=search_target,
+            )
+            if inv_track:
+                return [inv_track]
             oembed = cls._fetch_youtube_oembed(search_target)
             if not oembed or not oembed.get("title"):
                 return []
@@ -541,7 +1021,7 @@ class YTDLPExtractor:
             author_hint = oembed.get("author_name")
             override_url = search_target
 
-        # 1. Try JioSaavn first (~0.2s, full 320kbps studio audio)
+        # JioSaavn 320kbps studio audio (instant, never bot-blocked)
         try:
             tracks = cls._saavn_search(
                 lookup_query,
@@ -549,25 +1029,14 @@ class YTDLPExtractor:
                 requester_name,
                 strict_match=is_yt_url,
                 override_webpage_url=override_url,
+                author_hint=author_hint,
             )
             if tracks:
                 return tracks
-            # Retry with just the first segment before `|` if full title had extra tags
-            if "|" in lookup_query:
-                short_q = lookup_query.split("|")[0].strip()
-                tracks = cls._saavn_search(
-                    short_q,
-                    requester_id,
-                    requester_name,
-                    strict_match=is_yt_url,
-                    override_webpage_url=override_url,
-                )
-                if tracks:
-                    return tracks
         except Exception as saavn_exc:
             logger.warning("JioSaavn lookup failed for '%s': %s", lookup_query, saavn_exc)
 
-        # 2. Fallback to SoundCloud full-length non-preview track
+        # SoundCloud full-length non-preview fallback
         try:
             sc_tracks = cls._soundcloud_fallback(
                 lookup_query,
@@ -580,6 +1049,12 @@ class YTDLPExtractor:
                 return sc_tracks
         except Exception as sc_exc:
             logger.warning("SoundCloud fallback failed for '%s': %s", lookup_query, sc_exc)
+
+        # For text queries not found on JioSaavn/SoundCloud, search YouTube via Invidious proxy
+        if not is_yt_url:
+            inv_results = cls._invidious_search(lookup_query, requester_id, requester_name)
+            if inv_results:
+                return inv_results
 
         return []
 
@@ -604,15 +1079,26 @@ class YTDLPExtractor:
             h in search_target.lower() for h in ("youtube.com", "youtu.be")
         )
 
-        # On Render cloud without YT cookies (or when YT IP is blocked), resolve instantly via JioSaavn first!
-        if is_yt_or_search and not is_playlist and cls._prefer_cloud_fast_path():
-            fast_tracks = cls._fast_cloud_resolve(
-                cleaned, is_url, search_target, requester_id, requester_name
-            )
-            if fast_tracks:
-                return fast_tracks
+        # On Render cloud without YT cookies (or when YT IP is blocked), use cloud-safe multi-source stack
+        tried_cloud = False
+        if is_yt_or_search and cls._prefer_cloud_fast_path():
+            tried_cloud = True
+            if is_playlist:
+                list_id = cls._extract_playlist_id(search_target)
+                if list_id:
+                    inv_pl = cls._invidious_resolve_playlist(
+                        list_id, requester_id, requester_name, max_playlist_items
+                    )
+                    if inv_pl:
+                        return inv_pl
+            else:
+                fast_tracks = cls._fast_cloud_resolve(
+                    cleaned, is_url, search_target, requester_id, requester_name
+                )
+                if fast_tracks:
+                    return fast_tracks
 
-        # Direct yt-dlp extraction (local PC, non-YouTube URLs, explicit playlists, or fallback)
+        # Direct yt-dlp extraction (local PC, non-YouTube URLs, cookies configured, or last-resort fallback)
         try:
             info = cls._extract_youtube_once(
                 search_target,
@@ -630,12 +1116,21 @@ class YTDLPExtractor:
                 return tracks
         except Exception as primary_exc:
             logger.warning("Primary yt-dlp extraction failed for '%s': %s", search_target, primary_exc)
-            if is_yt_or_search:
-                fallback_tracks = cls._fast_cloud_resolve(
-                    cleaned, is_url, search_target, requester_id, requester_name
-                )
-                if fallback_tracks:
-                    return fallback_tracks
+            if is_yt_or_search and not tried_cloud:
+                if not is_playlist:
+                    fallback_tracks = cls._fast_cloud_resolve(
+                        cleaned, is_url, search_target, requester_id, requester_name
+                    )
+                    if fallback_tracks:
+                        return fallback_tracks
+                else:
+                    list_id = cls._extract_playlist_id(search_target)
+                    if list_id:
+                        inv_pl = cls._invidious_resolve_playlist(
+                            list_id, requester_id, requester_name, max_playlist_items
+                        )
+                        if inv_pl:
+                            return inv_pl
             raise primary_exc
 
         return []
@@ -643,14 +1138,70 @@ class YTDLPExtractor:
     @classmethod
     async def resolve_stream(cls, track: Track) -> Track:
         """Fetch a fresh playable audio stream URL right before starting playback."""
-        if track.stream_url and "saavncdn.com" in track.stream_url:
+        if track.source == "saavn" and track.stream_url:
+            return track
+        if (
+            track.source == "invidious"
+            and track.stream_url
+            and (time.monotonic() - track.stream_fetched_at) < 900
+        ):
             return track
         return await asyncio.to_thread(cls._resolve_stream_sync, track)
 
     @classmethod
+    def _apply_resolved_track(cls, target: Track, resolved: Track) -> Track:
+        target.stream_url = resolved.stream_url
+        target.http_headers = dict(resolved.http_headers or {"User-Agent": BROWSER_USER_AGENT})
+        target.duration = resolved.duration or target.duration
+        target.thumbnail = resolved.thumbnail or target.thumbnail
+        target.uploader = resolved.uploader or target.uploader
+        target.source = resolved.source
+        target.stream_fetched_at = time.monotonic()
+        return target
+
+    @classmethod
     def _resolve_stream_sync(cls, track: Track) -> Track:
-        if track.stream_url and "saavncdn.com" in track.stream_url:
+        if track.source == "saavn" and track.stream_url:
             return track
+
+        if track.source == "invidious":
+            vid = track.youtube_id or cls._extract_youtube_id(track.webpage_url)
+            if vid:
+                resolved = cls._invidious_resolve_video(
+                    vid,
+                    track.requester_id,
+                    track.requester_name,
+                    override_webpage_url=track.webpage_url,
+                )
+                if resolved and resolved.stream_url:
+                    return cls._apply_resolved_track(track, resolved)
+            # Fall back to JioSaavn / SoundCloud by title if Invidious goes down mid-playlist
+            for fn in (cls._saavn_search, cls._soundcloud_fallback):
+                try:
+                    alts = fn(
+                        track.title,
+                        track.requester_id,
+                        track.requester_name,
+                        strict_match=True,
+                        author_hint=track.uploader,
+                    )
+                    if alts and alts[0].stream_url:
+                        return cls._apply_resolved_track(track, alts[0])
+                except Exception as exc:
+                    logger.warning("Fallback stream resolve failed for '%s': %s", track.title, exc)
+
+        if track.source == "youtube" and cls._prefer_cloud_fast_path():
+            vid = track.youtube_id or cls._extract_youtube_id(track.webpage_url)
+            if vid:
+                resolved = cls._invidious_resolve_video(
+                    vid,
+                    track.requester_id,
+                    track.requester_name,
+                    override_webpage_url=track.webpage_url,
+                )
+                if resolved and resolved.stream_url:
+                    return cls._apply_resolved_track(track, resolved)
+
         info = cls._extract_youtube_once(
             track.webpage_url,
             is_playlist=False,
@@ -673,7 +1224,11 @@ class YTDLPExtractor:
         track.duration = info.get("duration") or track.duration
         track.uploader = info.get("uploader") or info.get("channel") or track.uploader
         track.thumbnail = info.get("thumbnail") or track.thumbnail
-        track.http_headers = dict(info.get("http_headers") or {})
+        headers = dict(info.get("http_headers") or {})
+        if "user-agent" not in {k.lower() for k in headers}:
+            headers["User-Agent"] = BROWSER_USER_AGENT
+        track.http_headers = headers
+        track.stream_fetched_at = time.monotonic()
         return track
 
 
@@ -916,7 +1471,7 @@ class GuildPlayer:
                     audio = discord.FFmpegPCMAudio(
                         next_track.stream_url,
                         executable=self.ffmpeg_path,
-                        before_options=FFMPEG_BEFORE_OPTIONS,
+                        before_options=_build_ffmpeg_before_options(next_track.http_headers),
                         options=FFMPEG_OPTIONS,
                     )
                     source = discord.PCMVolumeTransformer(audio, volume=self.volume)
@@ -950,7 +1505,7 @@ class GuildPlayer:
                     if self.text_channel:
                         try:
                             await self.text_channel.send(
-                                f"Track skip kar diya kyunki stream load nahi ho payi: **{next_track.title}** (`{exc}`)"
+                                f"Track skip kar diya kyunki stream load nahi ho payi: **{next_track.title}** (`{_format_user_error(exc)}`)"
                             )
                         except discord.HTTPException:
                             pass
@@ -1016,7 +1571,29 @@ class MusicCog(commands.Cog):
                     f"Mujhe {target_channel.mention} mein **Connect** aur **Speak** permission chahiye."
                 )
                 return None
-            return await target_channel.connect(self_deaf=True)
+            for attempt in range(2):
+                try:
+                    return await target_channel.connect(self_deaf=True, timeout=20.0, reconnect=True)
+                except (asyncio.TimeoutError, discord.ClientException) as exc:
+                    stale = ctx.guild.voice_client
+                    if stale:
+                        try:
+                            await stale.disconnect(force=True)
+                        except Exception:
+                            pass
+                    if attempt == 0:
+                        logger.warning(
+                            "Voice connect attempt 1 failed in %s (%s); retrying...",
+                            target_channel.id,
+                            exc,
+                        )
+                        await asyncio.sleep(1.5)
+                        continue
+                    logger.warning("Voice connect failed after retry in %s: %s", target_channel.id, exc)
+                    await ctx.send(
+                        "Voice channel connect hone mein timeout ho gaya. 2 second baad dobara `/play` try karo!"
+                    )
+                    return None
 
         if vc.channel.id != target_channel.id:
             if vc.is_playing() or vc.is_paused():
@@ -1077,7 +1654,7 @@ class MusicCog(commands.Cog):
             )
         except Exception as exc:
             logger.exception("yt-dlp search failed for query '%s': %s", query, exc)
-            await ctx.send(f"Song search/load karte waqt error aa gaya: `{exc}`")
+            await ctx.send(f"Song search/load karte waqt error aa gaya: `{_format_user_error(exc)}`")
             return
 
         if not tracks:

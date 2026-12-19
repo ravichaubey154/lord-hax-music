@@ -16,7 +16,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir \
     "discord.py[voice]>=2.7.1" \
     "davey>=0.1.6,<0.2" \
-    "yt-dlp[default]>=2025.1.0" \
+    "yt-dlp[default]>=2026.12.12" \
     "pycryptodome>=3.17.0" \
     "Pillow>=10.0.0" \
     "python-dotenv>=1.0.0"
