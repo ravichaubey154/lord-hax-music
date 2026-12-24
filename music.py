@@ -71,9 +71,15 @@ FILLER_STOP_WORDS: frozenset[str] = frozenset(
 )
 
 GENERIC_AUTHOR_MARKERS: tuple[str, ...] = (
-    "production", "records", "record", "music", "studio", "studios", "label",
-    "t-series", "zeemusic", "sony", "channel", "edits", "clips", "status",
+    "production", "productions", "records", "record", "music", "studio", "studios",
+    "label", "t-series", "zeemusic", "sony", "channel", "edits", "clips", "status",
     "beats", "official", "entertainment", "topic", "lyrics", "lofi", "mix",
+    "melody", "melodies", "vibes",
+)
+
+LOOP_TITLE_REGEX = re.compile(
+    r"\b(?:\d+\s*(?:minutes?|mins?|hours?|hrs?)|loop|on\s+repeat|non\s*-?\s*stop|extended|1\s*hr)\b",
+    re.IGNORECASE,
 )
 
 DERIVATIVE_STRONG_KEYWORDS: tuple[str, ...] = (
@@ -82,7 +88,43 @@ DERIVATIVE_STRONG_KEYWORDS: tuple[str, ...] = (
 )
 DERIVATIVE_LIGHT_KEYWORDS: tuple[str, ...] = (
     "remix", "slowed", "reverb", "8d", "nightcore", "sped up", "lofi",
-    "lo-fi", "unplugged", "mashup", "acoustic",
+    "lo-fi", "unplugged", "mashup", "acoustic", "relight", "bootleg", "vip",
+    "flip", "orchestral",
+)
+
+VISITOR_DATA_REGEX = re.compile(r"^Cg[ts]")
+INNERTUBE_SW_JS_DATA_URL = "https://music.youtube.com/sw.js_data"
+INNERTUBE_PLAYER_URL = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false"
+INNERTUBE_CLIENTS: tuple[dict, ...] = (
+    {
+        "name": "VISIONOS",
+        "clientName": "VISIONOS",
+        "clientVersion": "0.1",
+        "clientId": "101",
+        "userAgent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        ),
+        "osName": "visionOS",
+        "osVersion": "1.3.21O771",
+        "deviceMake": "Apple",
+        "deviceModel": "RealityDevice14,1",
+    },
+    {
+        "name": "ANDROID_VR_1_65_10",
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.65.10",
+        "clientId": "28",
+        "userAgent": (
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 "
+            "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        ),
+        "osName": "Android",
+        "osVersion": "12L",
+        "deviceMake": "Oculus",
+        "deviceModel": "Quest 3",
+        "androidSdkVersion": 32,
+    },
 )
 
 
@@ -233,15 +275,264 @@ class Track:
 
 
 class YTDLPExtractor:
-    """Multi-source audio resolver (Invidious proxy + JioSaavn 320kbps + SoundCloud + yt-dlp)."""
+    """Multi-source audio resolver (InnerTube VISIONOS/ANDROID_VR + Invidious + JioSaavn 320kbps + SoundCloud + yt-dlp)."""
 
     _yt_blocked_until: float = 0.0
+    _innertube_blocked_until: float = 0.0
+    _visitor_data: Optional[str] = None
+    _visitor_data_fetched_at: float = 0.0
     _ssl_ctx = ssl.create_default_context()
     _invidious_hosts: list[str] = list(INVIDIOUS_SEED_INSTANCES)
     _invidious_hosts_updated_at: float = 0.0
     _invidious_preferred_host: Optional[str] = None
     _invidious_preferred_until: float = 0.0
     _invidious_bad_hosts: dict[str, float] = {}
+
+    @classmethod
+    def _find_visitor_data_token(cls, obj: object) -> Optional[str]:
+        if isinstance(obj, str):
+            if len(obj) >= 16 and VISITOR_DATA_REGEX.match(obj):
+                return obj
+            return None
+        if isinstance(obj, list):
+            for item in obj:
+                hit = cls._find_visitor_data_token(item)
+                if hit:
+                    return hit
+        elif isinstance(obj, dict):
+            for val in obj.values():
+                hit = cls._find_visitor_data_token(val)
+                if hit:
+                    return hit
+        return None
+
+    @classmethod
+    def _get_visitor_data(cls, *, force_refresh: bool = False) -> Optional[str]:
+        """Fetch anonymous YouTube Music visitorData token from sw.js_data (cached 2h)."""
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and cls._visitor_data
+            and (now - cls._visitor_data_fetched_at) < 7200
+        ):
+            return cls._visitor_data
+        try:
+            req = urllib.request.Request(
+                INNERTUBE_SW_JS_DATA_URL,
+                headers={
+                    "User-Agent": BROWSER_USER_AGENT,
+                    "Accept": "*/*",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8, context=cls._ssl_ctx) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+            if raw.startswith(")]}'"):
+                raw = raw[4:]
+            data = json.loads(raw)
+            token = cls._find_visitor_data_token(data)
+            if token:
+                cls._visitor_data = token
+                cls._visitor_data_fetched_at = now
+                return token
+        except Exception as exc:
+            logger.debug("Failed to fetch YouTube visitorData: %s", exc)
+        return cls._visitor_data if not force_refresh else None
+
+    @classmethod
+    def _probe_stream_range(
+        cls,
+        url: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        range_spec: str = "bytes=0-63",
+        timeout: int = 6,
+    ) -> bool:
+        """Verify stream URL serves real media bytes at the requested Range offset (rejects 403/1MiB previews)."""
+        req_headers = {"User-Agent": BROWSER_USER_AGENT, "Range": range_spec}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=cls._ssl_ctx) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                chunk = resp.read(64)
+                if status not in (200, 206) or not chunk:
+                    return False
+                if ctype and not any(
+                    ok in ctype for ok in ("audio/", "video/", "application/octet-stream")
+                ):
+                    return False
+                return True
+        except Exception as exc:
+            logger.debug("Stream range probe (%s) failed for %s: %s", range_spec, url[:80], exc)
+            return False
+
+    @classmethod
+    def _innertube_resolve_video(
+        cls,
+        video_id: str,
+        requester_id: int,
+        requester_name: str,
+        override_webpage_url: Optional[str] = None,
+    ) -> tuple[Optional[Track], Optional[dict]]:
+        """Resolve direct full-file YouTube audio via anonymous InnerTube VISIONOS / ANDROID_VR 1.65.10."""
+        if time.monotonic() < cls._innertube_blocked_until:
+            return None, None
+
+        visitor_data = cls._get_visitor_data()
+        if not visitor_data:
+            return None, None
+
+        region = os.getenv("YT_REGION", "IN").strip().upper() or "IN"
+        meta_hint: Optional[dict] = None
+        saw_bot_block = False
+        refreshed_once = False
+
+        for cfg in INNERTUBE_CLIENTS:
+            for _attempt in range(2):
+                client_payload = {
+                    "clientName": cfg["clientName"],
+                    "clientVersion": cfg["clientVersion"],
+                    "osName": cfg["osName"],
+                    "osVersion": cfg["osVersion"],
+                    "deviceMake": cfg["deviceMake"],
+                    "deviceModel": cfg["deviceModel"],
+                    "gl": region,
+                    "hl": "en",
+                    "visitorData": visitor_data,
+                }
+                if "androidSdkVersion" in cfg:
+                    client_payload["androidSdkVersion"] = cfg["androidSdkVersion"]
+                body = json.dumps(
+                    {
+                        "context": {"client": client_payload},
+                        "videoId": video_id,
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    INNERTUBE_PLAYER_URL,
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "X-Goog-Api-Format-Version": "1",
+                        "X-YouTube-Client-Name": cfg["clientId"],
+                        "X-YouTube-Client-Version": cfg["clientVersion"],
+                        "X-Origin": "https://music.youtube.com",
+                        "Referer": "https://music.youtube.com/",
+                        "X-Goog-Visitor-Id": visitor_data,
+                        "User-Agent": cfg["userAgent"],
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=8, context=cls._ssl_ctx) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                except Exception as exc:
+                    logger.warning("InnerTube %s failed for %s: %s", cfg["name"], video_id, exc)
+                    break
+
+                details = data.get("videoDetails") or {}
+                if details and details.get("title"):
+                    meta_hint = details
+
+                ps = data.get("playabilityStatus") or {}
+                status = str(ps.get("status") or "")
+                reason = str(ps.get("reason") or "")
+                if status != "OK":
+                    low_reason = reason.lower()
+                    if any(m in low_reason for m in ("not a bot", "sign in to confirm")):
+                        saw_bot_block = True
+                    if status in ("LOGIN_REQUIRED", "UNPLAYABLE") and not refreshed_once:
+                        refreshed_once = True
+                        new_vd = cls._get_visitor_data(force_refresh=True)
+                        if new_vd and new_vd != visitor_data:
+                            visitor_data = new_vd
+                            continue
+                    logger.warning(
+                        "InnerTube %s unavailable for %s: %s (%s)",
+                        cfg["name"],
+                        video_id,
+                        status,
+                        reason[:100],
+                    )
+                    break
+
+                adaptive = (data.get("streamingData") or {}).get("adaptiveFormats") or []
+                audio_fmts = [
+                    f
+                    for f in adaptive
+                    if str(f.get("mimeType") or "").startswith("audio/") and f.get("url")
+                ]
+                if not audio_fmts:
+                    break
+
+                chosen = None
+                for preferred_itag in INVIDIOUS_PREFERRED_ITAGS:
+                    match = next((f for f in audio_fmts if str(f.get("itag")) == preferred_itag), None)
+                    if match:
+                        chosen = match
+                        break
+                if chosen is None:
+                    chosen = max(audio_fmts, key=lambda f: int(f.get("bitrate") or 0))
+
+                stream_url = str(chosen["url"])
+                headers = {"User-Agent": cfg["userAgent"]}
+                clen_raw = chosen.get("contentLength")
+                clen = int(clen_raw) if str(clen_raw or "").isdigit() else 0
+                # Probe past the ~1 MiB preview cap when possible so playback never stalls at ~60s
+                range_spec = "bytes=1200000-1200511" if clen > 1_250_000 else "bytes=0-63"
+                if not cls._probe_stream_range(stream_url, headers=headers, range_spec=range_spec, timeout=6):
+                    logger.warning(
+                        "InnerTube %s range probe rejected %s (itag=%s, range=%s)",
+                        cfg["name"],
+                        video_id,
+                        chosen.get("itag"),
+                        range_spec,
+                    )
+                    break
+
+                length_raw = details.get("lengthSeconds")
+                duration = int(length_raw) if str(length_raw or "").isdigit() else None
+                title = html.unescape(str(details.get("title") or "YouTube Audio")).strip()
+                author = html.unescape(str(details.get("author") or "YouTube")).strip()
+                thumbs = (details.get("thumbnail") or {}).get("thumbnails") or []
+                thumb = (
+                    str(thumbs[-1]["url"])
+                    if thumbs and str(thumbs[-1].get("url") or "").startswith("https://")
+                    else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                )
+                logger.info(
+                    "Resolved via InnerTube (%s, itag=%s): %s (%ss)",
+                    cfg["name"],
+                    chosen.get("itag"),
+                    title,
+                    duration,
+                )
+                return (
+                    Track(
+                        title=title,
+                        webpage_url=override_webpage_url or f"https://www.youtube.com/watch?v={video_id}",
+                        requester_id=requester_id,
+                        requester_name=requester_name,
+                        duration=duration,
+                        thumbnail=thumb,
+                        uploader=author,
+                        stream_url=stream_url,
+                        http_headers=headers,
+                        source="innertube",
+                        youtube_id=video_id,
+                        stream_fetched_at=time.monotonic(),
+                    ),
+                    meta_hint,
+                )
+
+        if saw_bot_block:
+            cls._innertube_blocked_until = time.monotonic() + 300
+            logger.warning("InnerTube blocked by bot check on this host; cooling down for 5m.")
+        return None, meta_hint
 
     @staticmethod
     def _is_url(query: str) -> bool:
@@ -356,7 +647,7 @@ class YTDLPExtractor:
             flags=re.IGNORECASE,
         )
         s = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]+", " ", s)
-        s = re.sub(r"[|•·/\\\-–—.,!?&+]+", " ", s)
+        s = re.sub(r"[|•·/\\\-–—.,!?&+×]+", " ", s)
         s = re.sub(
             r"\b(official|music|video|audio|lyric|lyrics|lyrical|4k|hd|uhd|full\s*song|full\s*video|new\s*song|latest\s*song|song|ft\.?|feat\.?|prod\.?|records?|record|music\s*label|t-series|zeemusic|sony\s*music|kripa|visualiser|visualizer|whatsapp|status)\b",
             " ",
@@ -365,8 +656,19 @@ class YTDLPExtractor:
         )
         s = re.sub(r"\s+[xX]\s+", " ", f" {s} ")
         s = re.sub(r"\s+", " ", s).strip(" -–—:")
-        words = s.split()
-        return " ".join(words[:12]) if words else ""
+        return s
+
+    @staticmethod
+    def _parse_iso8601_duration(iso_str: str) -> Optional[int]:
+        """Parse YouTube meta itemprop='duration' values like 'PT4M44S' into seconds."""
+        m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", (iso_str or "").strip(), re.IGNORECASE)
+        if not m:
+            return None
+        hours = int(m.group(1) or 0)
+        mins = int(m.group(2) or 0)
+        secs = int(m.group(3) or 0)
+        total = hours * 3600 + mins * 60 + secs
+        return total if total > 0 else None
 
     @staticmethod
     def _tokenize(text: str) -> set[str]:
@@ -398,8 +700,8 @@ class YTDLPExtractor:
         cls,
         raw_title: str,
         author_hint: Optional[str] = None,
-    ) -> tuple[list[str], set[str], set[str]]:
-        """Build ranked, deduplicated search queries plus (anchor_tokens, all_core_tokens)."""
+    ) -> tuple[list[str], set[str], set[str], set[str]]:
+        """Build ranked, deduplicated search queries plus (anchor_tokens, all_core_tokens, author_tokens)."""
         unescaped = html.unescape(raw_title or "").strip()
         raw_segments = [seg.strip() for seg in re.split(r"[|•·–—]+|\s+-\s+", unescaped) if seg.strip()]
         clean_segments: list[str] = []
@@ -417,26 +719,37 @@ class YTDLPExtractor:
         if not all_core_tokens:
             all_core_tokens = cls._tokenize(full_cleaned)
 
-        candidates: list[str] = []
-        if len(clean_segments) >= 2:
-            # Prefer "Song Artist" (e.g. "Alfaaz Hamza Malik Zain Zohaib") first
-            candidates.append(f"{clean_segments[0]} {clean_segments[1]}")
-            second_words = clean_segments[1].split()
-            if len(second_words) > 2:
-                candidates.append(f"{clean_segments[0]} {' '.join(second_words[:2])}")
-        if full_cleaned:
-            candidates.append(full_cleaned)
+        author_tokens: set[str] = set()
+        clean_author = ""
         if author_hint and not cls._is_generic_author(author_hint):
             clean_author = cls._clean_search_title(author_hint)
             author_tokens = cls._core_tokens(clean_author)
-            if clean_author and author_tokens and not author_tokens.issubset(all_core_tokens):
-                base_seg = clean_segments[0] if clean_segments else full_cleaned
-                candidates.append(f"{base_seg} {clean_author}")
+
+        def _cap(q: str, max_words: int = 10) -> str:
+            ws = q.split()
+            return " ".join(ws[:max_words]) if ws else q
+
+        candidates: list[str] = []
+        base_seg = clean_segments[0] if clean_segments else _cap(full_cleaned, 6)
+        if clean_author and author_tokens and not author_tokens.issubset(anchor_tokens):
+            # Highest precision: "Song Title + Channel/Artist" (hits exact studio uploads immediately)
+            candidates.append(_cap(f"{base_seg} {clean_author}", 10))
+        if len(clean_segments) >= 2:
+            # Next: "Song + Segment 2" (e.g. "Alfaaz Hamza Malik Zain Zohaib")
+            candidates.append(_cap(f"{clean_segments[0]} {clean_segments[1]}", 10))
+            second_words = clean_segments[1].split()
+            if len(second_words) > 2:
+                candidates.append(_cap(f"{clean_segments[0]} {' '.join(second_words[:2])}", 10))
+        if len(clean_segments) >= 3:
+            # Handles "Song | SEO Description | Artist"
+            candidates.append(_cap(f"{clean_segments[0]} {clean_segments[-1]}", 10))
+        if full_cleaned:
+            candidates.append(_cap(full_cleaned, 10))
         words = full_cleaned.split()
         if len(words) > 4:
             candidates.append(" ".join(words[:4]))
         if clean_segments and len(clean_segments[0]) >= 4:
-            candidates.append(clean_segments[0])
+            candidates.append(_cap(clean_segments[0], 6))
 
         seen: set[str] = set()
         deduped: list[str] = []
@@ -445,33 +758,79 @@ class YTDLPExtractor:
             if q_norm and q_norm.lower() not in seen:
                 seen.add(q_norm.lower())
                 deduped.append(q_norm)
-        return deduped, anchor_tokens, all_core_tokens
+        return deduped, anchor_tokens, all_core_tokens, author_tokens
 
     @classmethod
     def _score_candidate(
         cls,
-        candidate_text: str,
+        candidate_title: str,
+        candidate_artist: str,
         anchor_tokens: set[str],
         all_core_tokens: set[str],
         *,
+        author_tokens: Optional[set[str]] = None,
         strict_match: bool,
         requested_text: str = "",
+        candidate_duration: Optional[int | float] = None,
+        expected_duration: Optional[int] = None,
+        is_loop_video: bool = False,
     ) -> float:
-        """Score a candidate using core song/artist tokens; reject filler-only and unrequested covers."""
-        cand_tokens = cls._tokenize(candidate_text)
+        """Score a candidate using anchor/core tokens, artist match, duration proximity, and cover penalty."""
+        cand_title_tokens = cls._tokenize(candidate_title)
+        cand_artist_tokens = cls._tokenize(candidate_artist)
+        cand_tokens = cand_title_tokens | cand_artist_tokens
         if not all_core_tokens:
-            return 0.0
+            return -1.0
         matched = all_core_tokens & cand_tokens
         if not matched:
-            return 0.0
+            return -1.0
         if strict_match:
-            if anchor_tokens and not (anchor_tokens & cand_tokens):
-                return 0.0
+            if anchor_tokens:
+                anchor_matched = len(anchor_tokens & cand_tokens)
+                if anchor_matched == 0:
+                    return -1.0
+                if len(anchor_tokens) >= 3 and anchor_matched < 2:
+                    return -1.0
             if len(all_core_tokens) >= 2 and len(matched) < 2:
-                return 0.0
-        score = len(matched) / len(all_core_tokens)
+                return -1.0
 
-        cand_low = html.unescape(candidate_text).lower()
+        anchor_ratio = (
+            len(anchor_tokens & cand_tokens) / len(anchor_tokens)
+            if anchor_tokens
+            else 1.0
+        )
+        core_ratio = len(matched) / len(all_core_tokens)
+        score = (0.55 * anchor_ratio) + (0.45 * core_ratio)
+
+        # Strongly prefer exact artist/channel matches over random same-title uploads
+        if author_tokens:
+            artist_hits = len(author_tokens & cand_artist_tokens) / len(author_tokens)
+            any_hits = len(author_tokens & cand_tokens) / len(author_tokens)
+            score += max(0.65 * artist_hits, 0.35 * any_hits)
+
+        # Reward duration proximity and penalize wildly different lengths (skip for loop/repeat videos)
+        if (
+            not is_loop_video
+            and expected_duration
+            and expected_duration > 0
+            and candidate_duration
+            and candidate_duration > 0
+        ):
+            cand_dur = int(candidate_duration)
+            diff = abs(cand_dur - expected_duration)
+            ratio = max(cand_dur, expected_duration) / max(min(cand_dur, expected_duration), 1)
+            if diff <= 10:
+                score += 0.40
+            elif diff <= 30:
+                score += 0.25
+            elif diff <= 60:
+                score += 0.05
+            elif ratio >= 1.8 or diff >= 180:
+                score -= 0.55
+            elif ratio >= 1.4 or diff >= 90:
+                score -= 0.25
+
+        cand_low = html.unescape(f"{candidate_title} {candidate_artist}").lower()
         req_low = html.unescape(requested_text).lower()
         for kw in DERIVATIVE_STRONG_KEYWORDS:
             if re.search(rf"\b{re.escape(kw)}\b", cand_low) and kw not in req_low:
@@ -720,6 +1079,31 @@ class YTDLPExtractor:
             logger.debug("oEmbed lookup failed for %s: %s", video_url, exc)
             return None
 
+    @classmethod
+    def _fetch_youtube_duration(cls, video_url: str) -> Optional[int]:
+        """Best-effort duration lookup from public YouTube watch HTML (returns None if blocked)."""
+        try:
+            req = urllib.request.Request(
+                video_url,
+                headers={
+                    "User-Agent": BROWSER_USER_AGENT,
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=5, context=cls._ssl_ctx) as resp:
+                # Meta/player JSON duration appears early in the document; cap read to 1.5 MB
+                snippet = resp.read(1_500_000).decode("utf-8", errors="ignore")
+            m = re.search(r'"lengthSeconds":"(\d+)"', snippet)
+            if m:
+                val = int(m.group(1))
+                return val if val > 0 else None
+            m2 = re.search(r'itemprop="duration"\s+content="(PT[^"]+)"', snippet)
+            if m2:
+                return cls._parse_iso8601_duration(m2.group(1))
+        except Exception as exc:
+            logger.debug("Watch-page duration lookup failed for %s: %s", video_url, exc)
+        return None
+
     @staticmethod
     def _decrypt_saavn_url(enc_url: str, has_320: bool) -> str:
         cipher = DES.new(b"38346591", DES.MODE_ECB)
@@ -739,9 +1123,11 @@ class YTDLPExtractor:
         strict_match: bool = False,
         override_webpage_url: Optional[str] = None,
         author_hint: Optional[str] = None,
+        expected_duration: Optional[int] = None,
+        is_loop_video: bool = False,
     ) -> tuple[list[Track], float]:
         """Search JioSaavn for full-length studio audio (320kbps/160kbps) and return (tracks, best_score)."""
-        search_queries, anchor_tokens, all_core_tokens = cls._build_search_candidates(
+        search_queries, anchor_tokens, all_core_tokens, author_tokens = cls._build_search_candidates(
             query, author_hint=author_hint
         )
         best_track: Optional[Track] = None
@@ -778,25 +1164,30 @@ class YTDLPExtractor:
                     for a in (mi.get("artistMap") or {}).get("primary_artists", [])
                     if a.get("name")
                 )
+                duration_raw = mi.get("duration")
+                duration = int(duration_raw) if str(duration_raw or "").isdigit() else None
                 raw_score = cls._score_candidate(
-                    f"{title} {artists}",
+                    title,
+                    artists,
                     anchor_tokens,
                     all_core_tokens,
+                    author_tokens=author_tokens,
                     strict_match=strict_match,
                     requested_text=query,
+                    candidate_duration=duration,
+                    expected_duration=expected_duration,
+                    is_loop_video=is_loop_video,
                 )
-                if strict_match and raw_score < 0.40:
+                if strict_match and raw_score < 0.45:
                     continue
                 if not strict_match and raw_score <= 0.0:
                     continue
                 # Slight preference for earlier JioSaavn relevance rank
-                score = raw_score - (idx * 0.02)
+                score = raw_score - (idx * 0.015)
 
                 if score > best_score:
                     has_320 = str(mi.get("320kbps", "")).lower() == "true"
                     stream_url = cls._decrypt_saavn_url(enc, has_320)
-                    duration_raw = mi.get("duration")
-                    duration = int(duration_raw) if str(duration_raw or "").isdigit() else None
                     thumb = (song.get("image") or "").replace("150x150", "500x500") or None
                     display_title = f"{title} — {artists}" if artists else (title or saavn_q)
 
@@ -814,7 +1205,7 @@ class YTDLPExtractor:
                         source="saavn",
                         stream_fetched_at=time.monotonic(),
                     )
-            if best_track is not None and best_score >= 0.85:
+            if best_track is not None and best_score >= 1.55:
                 break
 
         if best_track is None:
@@ -964,9 +1355,11 @@ class YTDLPExtractor:
         *,
         strict_match: bool = False,
         author_hint: Optional[str] = None,
+        expected_duration: Optional[int] = None,
+        is_loop_video: bool = False,
     ) -> tuple[list[Track], float]:
         """Fallback to SoundCloud across ranked candidates and return (tracks, best_score)."""
-        search_queries, anchor_tokens, all_core_tokens = cls._build_search_candidates(
+        search_queries, anchor_tokens, all_core_tokens, author_tokens = cls._build_search_candidates(
             search_query, author_hint=author_hint
         )
         opts = {
@@ -1009,20 +1402,25 @@ class YTDLPExtractor:
                 ]
                 for entry in pool:
                     score = cls._score_candidate(
-                        f"{entry.get('title') or ''} {entry.get('uploader') or entry.get('channel') or ''}",
+                        str(entry.get("title") or ""),
+                        str(entry.get("uploader") or entry.get("channel") or ""),
                         anchor_tokens,
                         all_core_tokens,
+                        author_tokens=author_tokens,
                         strict_match=strict_match,
                         requested_text=search_query,
+                        candidate_duration=entry.get("duration"),
+                        expected_duration=expected_duration,
+                        is_loop_video=is_loop_video,
                     )
-                    if strict_match and score < 0.40:
+                    if strict_match and score < 0.45:
                         continue
                     if not strict_match and score <= 0.0:
                         continue
                     if score > best_score:
                         best_score = score
                         best_entry = entry
-                if best_entry is not None and best_score >= 0.85:
+                if best_entry is not None and best_score >= 1.55:
                     break
 
         if best_entry is None:
@@ -1077,8 +1475,19 @@ class YTDLPExtractor:
         override_url: Optional[str] = None
         author_hint: Optional[str] = None
 
-        # For explicit YouTube URLs / Shorts, try exact Invidious proxied audio first
+        # For explicit YouTube URLs / Shorts, try direct InnerTube (VISIONOS/ANDROID_VR 1.65.10), then Invidious
+        expected_duration: Optional[int] = None
+        is_loop_video = False
         if is_yt_url and video_id:
+            it_track, it_meta = cls._innertube_resolve_video(
+                video_id,
+                requester_id,
+                requester_name,
+                override_webpage_url=search_target,
+            )
+            if it_track:
+                return [it_track]
+
             inv_track = cls._invidious_resolve_video(
                 video_id,
                 requester_id,
@@ -1087,12 +1496,28 @@ class YTDLPExtractor:
             )
             if inv_track:
                 return [inv_track]
-            oembed = cls._fetch_youtube_oembed(search_target)
-            if not oembed or not oembed.get("title"):
-                return []
-            lookup_query = oembed["title"]
-            author_hint = oembed.get("author_name")
+
+            if it_meta and it_meta.get("title"):
+                lookup_query = html.unescape(str(it_meta["title"]))
+                author_hint = html.unescape(str(it_meta.get("author") or "")) or None
+                len_raw = it_meta.get("lengthSeconds")
+                if str(len_raw or "").isdigit():
+                    expected_duration = int(len_raw)
+            else:
+                oembed = cls._fetch_youtube_oembed(search_target)
+                if not oembed or not oembed.get("title"):
+                    return []
+                lookup_query = oembed["title"]
+                author_hint = oembed.get("author_name")
+
             override_url = search_target
+            is_loop_video = bool(LOOP_TITLE_REGEX.search(lookup_query))
+            if is_loop_video:
+                expected_duration = None
+            elif not expected_duration:
+                expected_duration = cls._fetch_youtube_duration(search_target)
+                if expected_duration:
+                    logger.info("Fetched YouTube duration for %s: %ss", video_id, expected_duration)
 
         # 1. JioSaavn 320kbps studio audio (instant, never bot-blocked)
         saavn_tracks: list[Track] = []
@@ -1105,8 +1530,11 @@ class YTDLPExtractor:
                 strict_match=is_yt_url,
                 override_webpage_url=override_url,
                 author_hint=author_hint,
+                expected_duration=expected_duration,
+                is_loop_video=is_loop_video,
             )
-            if saavn_tracks and saavn_score >= 0.85:
+            early_threshold = 1.30 if is_yt_url else 0.95
+            if saavn_tracks and saavn_score >= early_threshold:
                 logger.info(
                     "Resolved via JioSaavn (score=%.2f): %s (%ss)",
                     saavn_score,
@@ -1127,6 +1555,8 @@ class YTDLPExtractor:
                 requester_name,
                 strict_match=is_yt_url,
                 author_hint=author_hint,
+                expected_duration=expected_duration,
+                is_loop_video=is_loop_video,
             )
         except Exception as sc_exc:
             logger.warning("SoundCloud fallback failed for '%s': %s", lookup_query, sc_exc)
@@ -1251,7 +1681,7 @@ class YTDLPExtractor:
         if track.source == "saavn" and track.stream_url:
             return track
         if (
-            track.source == "invidious"
+            track.source in ("invidious", "innertube")
             and track.stream_url
             and (time.monotonic() - track.stream_fetched_at) < 900
         ):
@@ -1274,9 +1704,17 @@ class YTDLPExtractor:
         if track.source == "saavn" and track.stream_url:
             return track
 
-        if track.source == "invidious":
+        if track.source in ("invidious", "innertube"):
             vid = track.youtube_id or cls._extract_youtube_id(track.webpage_url)
             if vid:
+                it_resolved, _ = cls._innertube_resolve_video(
+                    vid,
+                    track.requester_id,
+                    track.requester_name,
+                    override_webpage_url=track.webpage_url,
+                )
+                if it_resolved and it_resolved.stream_url:
+                    return cls._apply_resolved_track(track, it_resolved)
                 resolved = cls._invidious_resolve_video(
                     vid,
                     track.requester_id,
@@ -1285,7 +1723,7 @@ class YTDLPExtractor:
                 )
                 if resolved and resolved.stream_url:
                     return cls._apply_resolved_track(track, resolved)
-            # Fall back to JioSaavn / SoundCloud by title if Invidious goes down mid-playlist
+            # Fall back to JioSaavn / SoundCloud by title if direct YouTube/Invidious fails mid-playlist
             for fn in (cls._saavn_search, cls._soundcloud_fallback):
                 try:
                     alts = fn(
@@ -1303,6 +1741,14 @@ class YTDLPExtractor:
         if track.source == "youtube" and cls._prefer_cloud_fast_path():
             vid = track.youtube_id or cls._extract_youtube_id(track.webpage_url)
             if vid:
+                it_resolved, _ = cls._innertube_resolve_video(
+                    vid,
+                    track.requester_id,
+                    track.requester_name,
+                    override_webpage_url=track.webpage_url,
+                )
+                if it_resolved and it_resolved.stream_url:
+                    return cls._apply_resolved_track(track, it_resolved)
                 resolved = cls._invidious_resolve_video(
                     vid,
                     track.requester_id,
